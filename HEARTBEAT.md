@@ -6,6 +6,21 @@
 
 ---
 
+## Session 2026-12-09 - calendar find window and optional attendees (PR #16)
+
+### Done
+- Worktree `~/Workspaces/_wt/grounded-mcp-calendar-fixes`, branch `fix/calendar-timeslots-optional-attendees`. Live checkout untouched.
+- `find` accepts `timeSlots` and `timeslots`, errors on other shapes. Attendees accept `{email, type, name?}` on create, find and update. 218 tests pass, CI green. Knuth: 3 rounds, zero open.
+
+### Decisions
+- Shared `buildAttendees` is the single path for create, find and update; a conflicting duplicate address errors instead of picking a winner.
+- Add mode retypes an existing attendee only for an explicit object `type`; a plain string never does, so re-adding by string cannot demote someone.
+
+### Pending
+- Ankit merges. Nihaan restarts the MCP after merge.
+- Not fixed (pre-existing): `handleCalendar` returns no `isError`; `start`/`end` ignored when `timeConstraint` is given.
+
+
 ## Session 2026-11-05 — Teams sending checks, thread state, calendar conflicts
 
 ### Done
