@@ -237,10 +237,7 @@ async function createCalendarEvent(accessToken, params) {
   }
   
   if (attendees && attendees.length > 0) {
-    event.attendees = attendees.map(email => ({
-      emailAddress: { address: email },
-      type: "required"
-    }));
+    event.attendees = buildAttendees(attendees);
   }
   
   if (isOnlineMeeting) {
@@ -322,10 +319,19 @@ async function findMeetingTimes(accessToken, params) {
   return formatFindMeetingTimesResponse(response);
 }
 
+const ATTENDEE_TYPES = ['required', 'optional', 'resource'];
+
+// Accepts a plain email string (required) or {email|address, type?, name?}.
+// Throws on anything else so a bad attendee fails loudly instead of being
+// invited with the wrong type.
 function buildAttendees(attendeesInput) {
-  return attendeesInput.map(attendee => {
+  const built = attendeesInput.map(attendee => {
     if (typeof attendee === 'string') {
-      return { type: 'Required', emailAddress: { address: attendee } };
+      return { emailAddress: { address: attendee }, type: 'required' };
+    }
+
+    if (!attendee || typeof attendee !== 'object') {
+      throw new Error('Attendee must be an email string or an object {email, type?, name?}');
     }
 
     const address = attendee.email || attendee.address;
@@ -333,19 +339,53 @@ function buildAttendees(attendeesInput) {
       throw new Error('Attendee object must contain an email or address property');
     }
 
-    return {
-      type: attendee.type || 'Required',
-      emailAddress: {
-        address,
-        name: attendee.name
-      }
-    };
+    const type = attendee.type === undefined ? 'required' : String(attendee.type).toLowerCase();
+    if (!ATTENDEE_TYPES.includes(type)) {
+      throw new Error(`Invalid attendee type "${attendee.type}" for ${address}. Valid types: required, optional, resource`);
+    }
+
+    const emailAddress = { address };
+    if (attendee.name) emailAddress.name = attendee.name;
+    return { emailAddress, type };
   });
+
+  // The same address listed with two different types is ambiguous: reject it
+  // rather than let create, add and replace each pick a different winner.
+  const typeByAddress = new Map();
+  for (const a of built) {
+    const key = a.emailAddress.address.toLowerCase();
+    if (typeByAddress.has(key) && typeByAddress.get(key) !== a.type) {
+      throw new Error(`Conflicting attendee types for ${a.emailAddress.address}: list each address once`);
+    }
+    typeByAddress.set(key, a.type);
+  }
+  return built;
 }
 
+// Graph documents the property as `timeSlots`; the request body it accepts is
+// normalised to `timeslots` here. Any other shape throws: silently dropping a
+// caller's window made Graph fall back to working hours (a wrong "busy" answer).
 function buildTimeConstraint(explicitConstraint, start, end) {
-  if (explicitConstraint && explicitConstraint.timeslots && explicitConstraint.timeslots.length) {
-    return explicitConstraint;
+  if (explicitConstraint !== undefined && explicitConstraint !== null) {
+    const known = ['timeslots', 'timeSlots', 'activityDomain'];
+    const isObject = typeof explicitConstraint === 'object' && !Array.isArray(explicitConstraint);
+    const unknown = isObject ? Object.keys(explicitConstraint).filter(k => !known.includes(k)) : [];
+    const hasBoth = isObject && explicitConstraint.timeSlots !== undefined && explicitConstraint.timeslots !== undefined;
+    if (hasBoth) {
+      throw new Error('Invalid timeConstraint: provide timeSlots or timeslots, not both');
+    }
+    const slots = isObject ? (explicitConstraint.timeSlots ?? explicitConstraint.timeslots) : undefined;
+
+    if (!isObject || unknown.length || !Array.isArray(slots) || !slots.length) {
+      throw new Error(
+        'Invalid timeConstraint: expected {timeSlots: [{start: {dateTime, timeZone}, end: {dateTime, timeZone}}], activityDomain?: "work"|"personal"|"unrestricted"}' +
+        (unknown.length ? `. Unrecognised keys: ${unknown.join(', ')}` : '. timeSlots must be a non-empty array')
+      );
+    }
+
+    const normalised = { timeslots: slots };
+    if (explicitConstraint.activityDomain) normalised.activityDomain = explicitConstraint.activityDomain;
+    return normalised;
   }
 
   if (start && end) {
@@ -573,6 +613,18 @@ async function updateCalendarEvent(accessToken, params) {
         // Additive merge. Existing entries win on collision so an already
         // invited person keeps their type and their RSVP status instead of
         // being reset to a fresh Required/none invitation.
+        // Exception: an attendee object with an explicit `type` changes the
+        // type of the existing entry (status kept). A plain string never does.
+        const explicitType = new Map();
+        attendees.forEach((raw, i) => {
+          if (raw && typeof raw === 'object' && raw.type !== undefined) {
+            explicitType.set(keyOf(incoming[i]), incoming[i].type);
+          }
+        });
+        const retyped = existing.map(a => {
+          const t = explicitType.get(keyOf(a));
+          return t && t !== String(a.type || '').toLowerCase() ? { ...a, type: t } : a;
+        });
         const seen = new Set(existing.map(keyOf).filter(Boolean));
         const additions = incoming.filter(a => {
           const key = keyOf(a);
@@ -580,7 +632,7 @@ async function updateCalendarEvent(accessToken, params) {
           seen.add(key);
           return true;
         });
-        update.attendees = [...existing, ...additions];
+        update.attendees = [...retyped, ...additions];
       }
     }
   }
@@ -697,8 +749,21 @@ const calendarTools = [
         location: { type: "string", description: "Event location (for create/update)" },
         attendees: {
           type: "array",
-          items: { type: "string" },
-          description: "Attendee email addresses or objects (for create/find/update). On update, adds to the existing roster without cancelling the event — see attendeeMode."
+          items: {
+            anyOf: [
+              { type: "string", description: "Email address; invited as required" },
+              {
+                type: "object",
+                properties: {
+                  email: { type: "string", description: "Attendee email address" },
+                  type: { type: "string", enum: ["required", "optional", "resource"], description: "Default required. On update with attendeeMode add, an explicit type changes the type of someone already invited (RSVP kept)." },
+                  name: { type: "string", description: "Display name (optional)" }
+                },
+                required: ["email"]
+              }
+            ]
+          },
+          description: "Attendees (for create/find/update): each is an email string (required) or {email, type: 'required'|'optional'|'resource', name?}. On update, adds to the existing roster without cancelling the event — see attendeeMode."
         },
         applyToOccurrence: {
           type: "boolean",
@@ -719,7 +784,12 @@ const calendarTools = [
         },
         timeConstraint: {
           type: "object",
-          description: "Time constraint for findMeetingTimes with timeslots array"
+          description: "Time window for findMeetingTimes: {timeSlots: [{start: {dateTime, timeZone}, end: {dateTime, timeZone}}], activityDomain?: 'work'|'personal'|'unrestricted'}. Graph's `timeSlots` and lowercase `timeslots` are both accepted. Any other shape returns an error. Without it, Graph defaults to working hours (to 17:00), so pass activityDomain 'unrestricted' to search outside them.",
+          properties: {
+            timeSlots: { type: "array", items: { type: "object" } },
+            timeslots: { type: "array", items: { type: "object" } },
+            activityDomain: { type: "string", enum: ["work", "personal", "unrestricted"] }
+          }
         },
         maxCandidates: {
           type: "number",

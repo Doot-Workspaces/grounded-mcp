@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed — calendar find window and optional attendees (2026-12-09)
+
+- **`calendar` `find` silently dropped `timeConstraint.timeSlots`.** Only lowercase `timeslots` was read, so a Graph-cased window was discarded, Graph fell back to working hours (to 17:00 IST) and an attendee was reported busy after 17:00. Both casings are now accepted and sent as `timeslots`, `activityDomain` is kept, and an unrecognised or empty shape, or supplying both `timeSlots` and `timeslots`, returns an error instead of being ignored.
+- **Optional attendees were impossible.** `create` forced every attendee to `required` and the schema rejected objects. Each attendee may now be an email string (required) or `{email, type: "required"|"optional"|"resource", name?}`, on create, find and update. An invalid type, or the same address listed with two different types, returns an error. On update with `attendeeMode: add`, an object with an explicit `type` changes the type of someone already invited (RSVP kept); a plain string never does.
+- Tests: `server/tests/calendar-find-and-attendees.test.js` (15 tests).
+
 ### Added — Teams sending checks and conflict surfacing (2026-11-05)
 
 Each item comes from a repeated Teams or calendar failure seen in production use.
